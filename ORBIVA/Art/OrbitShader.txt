@@ -1,0 +1,105 @@
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms {
+    float4 rect;   // center and radius in normalized device space
+    float4 body;   // kind, rotation, tilt, extent
+    float4 light;  // direction, level of development
+    float4 tint;   // atmosphere, time
+};
+struct Raster { float4 position [[position]]; float2 p; };
+vertex Raster orbitVertex(uint i [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
+    float2 q = float2((i&1)*2.0-1.0, (i>>1)*2.0-1.0) * u.body.w;
+    return {float4(u.rect.xy + u.rect.zw*q, 0,1), float2(q.x,-q.y)};
+}
+constexpr sampler surface(filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+float2 projectSphere(float3 n, float rotation) {
+    return float2(atan2(n.x,n.z)*0.159154943 + rotation,0.5+asin(clamp(n.y,-1.0f,1.0f))*0.318309886);
+}
+float4 star(float2 p, float r, constant Uniforms &u, texture2d<float> tex) {
+    float t = u.tint.w;
+    float a = atan2(p.y,p.x)*.15915494;
+    float2 uv = float2(a+.023*t, r*.24+.05*sin(11*a+t*.33));
+    float flow = tex.sample(surface,uv).g;
+    float3 n = float3(p,sqrt(saturate(1.0-r*r)));
+    float2 st = projectSphere(n,u.body.y);
+    float3 lava = tex.sample(surface,st+float2(.004*flow,0)).rgb;
+    float heat = tex.sample(surface,st*float2(1.3,1)+float2(-t*.012,0)).g;
+    float3 mid = float3(1,.54,.07);
+    float3 hot = float3(1,.99,.73);
+    float3 edge = float3(1,.28,.018);
+    if(u.body.x==9) {
+        mid = float3(.12,.67,1); hot=float3(.87,1,1); edge=float3(.11,.35,1);
+    }
+    if(u.body.x==10) {
+        mid=float3(.74,.32,1); hot=float3(1,.88,1); edge=float3(.5,.085,.99);
+    }
+    float fuzz = tex.sample(surface,float2(a-.009*t+.01*flow,.12+r*.5)).g;
+    float variations = (lava.g-.5)*1.6+(heat-.5)*.8;
+    float3 disk = mix(mid,hot,saturate(.31+.58*n.z+variations));
+    disk = mix(disk,edge,saturate(-variations)*.94);
+    disk += hot*.57*exp(-abs(r-.994)*54);
+    float d = max(0.0f,r-1);
+    float plume = pow(flow,3.8)*.21+pow(fuzz,6.0)*.17;
+    float mantle = exp(-d*10)*.32 + exp(-d*29)*.78;
+    float flare = (1-smoothstep(.0,.06,abs(d-plume))) * exp(-d*5) * flow;
+    float rays = .38*pow(fuzz,3.0)*exp(-d*4.8);
+    float bloom = exp(-d*1.52)*.36 + exp(-d*4.2)*.34;
+    float3 outer = edge*(mantle+rays+bloom+flare) + mid*(rays+.67*flare+mantle*.68);
+    float alpha = saturate(mantle + rays + flare + bloom*.52);
+    float diskAlpha = 1-smoothstep(.992,1.008,r);
+    return mix(float4(outer,alpha),float4(disk,1),diskAlpha)*(1-smoothstep(3.0,3.95,r));
+}
+fragment float4 orbitFragment(Raster in [[stage_in]],constant Uniforms &u [[buffer(0)]],texture2d<float> tex [[texture(0)]]) {
+    float2 p=in.p;
+    float r=length(p);
+    if(u.body.x >= 8) return star(p,r,u,tex);
+    float tilt = u.body.z;
+    float2 q=float2(p.x*cos(tilt)-p.y*sin(tilt),p.x*sin(tilt)+p.y*cos(tilt));
+    // Orthographic ray/sphere intersection, diffuse day side and atmospheric scattering.
+    float z=sqrt(saturate(1-r*r));
+    float3 light=normalize(u.light.xyz);
+    float3 normal=float3(p,z);
+    float3 axisNormal=float3(q,z);
+    float2 uv=projectSphere(axisNormal,u.body.y);
+    float3 base=tex.sample(surface,uv).rgb;
+    float lighting = dot(normal,light);
+    float sun = smoothstep(-.35,1.0,lighting);
+    float diffuse = .095 + .91*sqrt(sun);
+    float mirror = pow(saturate(dot(normal,normalize(light+float3(0,0,1)))),34.0);
+    float3 atm=u.tint.xyz;
+    float3 col=base*diffuse+float3(.018,.021,.063)*(1-sun);
+    if(u.body.x==0 || u.body.x==4) col+=float3(.58,.78,1)*mirror*.55*max(0.0f,base.b-base.r);
+    // Stable surface-space settlements light up on the night side as cities grow.
+    if(u.light.w >= 2 && r < 1) {
+        float2 cells=uv*float2(380,190);
+        float2 cell=floor(cells);
+        float rnd=fract(sin(dot(cell,float2(25.236,7.764)))*317.73);
+        float density = tex.sample(surface,uv*float2(2.4,1.1)).g;
+        float land = (u.body.x==0) ? smoothstep(-.14,.06,base.g-base.b) : 1;
+        float population = smoothstep(.51,.68,density)*land;
+        float night = smoothstep(.0,.57,-lighting+.17);
+        float dotLight = exp(-12.0*dot(fract(cells)-.5,fract(cells)-.5));
+        float city = population*night*step(1.07-.12*u.light.w,rnd);
+        col+=float3(1,.69,.27)*city*(.17+2.4*dotLight);
+    }
+    float rim=pow(1-z,2.4);
+    col+=atm*(.09+.84*sun)*rim+atm*.095*sun;
+    float w=max(.001f,fwidth(r));
+    float outside=max(r-1,0.0f);
+    float glow=(.29*exp(-outside*19)+.14*exp(-outside*6))*(.36+sun);
+    float alpha=1-smoothstep(1-w,1+w,r);
+    float4 finalColor=mix(float4(glow*atm,glow*.42),float4(col,1),alpha);
+    // Inclined ring plane intersects the planet, hiding the far half of the rings.
+    if(u.body.x==3) {
+        float rd=length(float2(q.x,q.y*3.25));
+        float thickness=smoothstep(1.17,1.23,rd)*(1-smoothstep(1.93,2.02,rd));
+        float lines=.62+.13*sin(rd*47)+.10*sin(rd*138)+.09*sin(rd*217);
+        float gap=smoothstep(.0,.034,abs(rd-1.69));
+        float3 rock=mix(float3(.55,.36,.25),float3(1,.89,.73),lines);
+        float shadow=smoothstep(-.98,-.53,dot(p,light.xy));
+        float visible= q.y>0 ? 1 : (1-alpha);
+        float m=saturate(thickness*gap*visible*lines*1.35);
+        finalColor=mix(finalColor,float4(rock*(.56+.48*shadow),1),m);
+    }
+    return finalColor;
+}
